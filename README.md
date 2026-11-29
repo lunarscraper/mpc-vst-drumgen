@@ -148,6 +148,14 @@ Effekte: CC 90 Remix On, 91 Mode, 92 Type, 93 Every, 94 Remix Target, 95 Echo On
 schalten ab 64 ein, Tasten (Generate, Variate, Dice, Load, Save) lösen ab 64 aus. Ein Faderfox EC4
 mit acht Density-Reglern (CC 13, 23 … 83) ist damit ein direkter NGEN-Ersatz für die Hände.
 
+## Zentrale (SeqHub, ab der Fassung vom 29.11.2026)
+
+DrumGen meldet seine Spuren laufend an die gemeinsame Zentrale der Force-Sequencer
+(`/dev/shm/forcehub-seq`, Datei `vst/seqhub.h`, gleich in allen beteiligten Repos). Das Plugin
+**Matrix** (ab 0.3.0) zeigt sie auf den Clip-Pads (Launch-Taste 2 blättert weiter) und auf dem iPad im
+Reiter „Zentrale“. Gemeldet werden alle Spuren mit Länge, Steps (mit Velocity), Note, Kanal, Lauflicht und An/Aus. Nur Anzeige: die Zentrale ändert an DrumGen nichts. Ohne Matrix kostet das
+praktisch nichts.
+
 ## Presets und Projekt
 
 Das Projekt speichert alle Einstellungen **und** die Würfelwerte jedes Steps, ein geladenes Projekt

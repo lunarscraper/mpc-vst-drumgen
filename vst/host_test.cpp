@@ -15,6 +15,7 @@
 #include <map>
 #include <vector>
 #include <dlfcn.h>
+#include "seqhub.h"
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -190,6 +191,24 @@ int main(int argc, char **argv) {
     std::printf("TECHNO kick: %s\n", disp(a, pat[0]).c_str());
     std::string k = steps_only(disp(a, pat[0]));
     CHECK(k.size() == 32 && k[0] == 'X' && k[4] == 'X' && k[8] == 'X' && k[12] == 'X', "techno kick has the four on the floor: %s", k.c_str());
+    {   /* the sequencer hub (seqhub.h): both instances publish their 8 lanes, as Matrix reads them */
+        play(a, 2); play(b, 2);
+        SeqHubReader hr; SeqHubData d{}; int found = 0, ok_lane = 0;
+        if (hr.open())
+            for (int i = 0; i < SEQHUB_SLOTS; i++)
+                if (hr.read(i, d) && !std::strncmp(d.name, "DrumGen", 7)) {
+                    found++;
+                    if (d.nlanes == 8 && d.kind == SEQHUB_DRUM && d.lane[0].len == 32 && d.lane[5].len == 16 && d.vel[0][0] == 127 &&
+                        d.vel[0][4] && d.vel[0][8] && d.vel[0][12] && !d.vel[5][20] && !d.running && d.lane[0].pos == -1) ok_lane++;
+                }
+        CHECK(found == 2 && ok_lane >= 1, "hub: %d DrumGen slots, %d with the techno kick on lane 1", found, ok_lane);
+        play(a, 40, false);   /* running: every lane on its step */
+        int running = 0;
+        for (int i = 0; i < SEQHUB_SLOTS; i++)
+            if (hr.read(i, d) && !std::strncmp(d.name, "DrumGen", 7) && d.running && d.lane[0].pos >= 0 && d.lane[5].pos >= 0 && d.lane[5].pos < 16) running++;
+        CHECK(running == 1, "hub: one instance running with lane positions (%d)", running);
+        play(a, 0);
+    }
 
     /* style change: BOSSA (index of BOSSA in the sorted factory list = 1) */
     set_int(a, style, 1, 0, 15);

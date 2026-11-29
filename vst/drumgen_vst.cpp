@@ -2,6 +2,8 @@
  * drumgen_vst.cpp - DrumGen: an 8-lane probability drum generator after the Spektro Audio
  * NGEN's DRUMGEN, as a VST2 MIDI generator for the MPC OS plugin host (MPC / Force),
  * hand-written VST2 shell after mpc-vst-euclidier (Euclidier FX).
+ * SEQUENCER HUB (seqhub.h): every block publishes the 8 lanes (velocities, length, play position, note, channel,
+ * on/off) to /dev/shm/forcehub-seq, where Matrix shows them on the Force's pads and the iPad. Display only.
  *
  * SOURCES (what a lane draws its hits from)
  *   NGEN    DRUMGEN templates (.hex, 192 bytes: 4 parts x 3 velocity layers 127/80/30 x 32 steps,
@@ -73,6 +75,7 @@
 #include "params.h"
 #include "popup.h"    /* mpc-vst-plugins wrapper/popup.h, copied into build/ by build.sh */
 #include "grooves.h"
+#include "seqhub.h"   /* the sequencer hub: Matrix shows these lanes (same file in every plugin repo) */
 
 /* ---- VST2 ABI (hand-written; no Steinberg SDK) ---------------------------- */
 struct AEffect;
@@ -116,7 +119,7 @@ enum { audioMasterAutomate = 0, audioMasterGetTime = 7, audioMasterUpdateDisplay
 enum { kVstTransportPlaying = 1 << 1, kVstPpqPosValid = 1 << 9, kVstTempoValid = 1 << 10 };
 enum { effFlagsCanReplacing = 1 << 4, effFlagsProgramChunks = 1 << 5, effFlagsIsSynth = 1 << 8 };
 
-#define BUILD_ID "drumgen-1.1.0"
+#define BUILD_ID "drumgen-1.2.0"
 #ifdef PLUG_EFFECT
 #define PLUG_MODE "effect"
 #else
@@ -499,6 +502,8 @@ struct Plugin {
     QEv q[1024];                            /* FX notes between steps (ratchets, rolls, echoes) */
     int qn = 0;
     bool rmx_now = false;                   /* the current bar is being remixed (status line) */
+    SeqHubWriter hub;                       /* the sequencer hub (audio thread after open) */
+    bool hub_ok = false;
 #ifndef NO_ALSA
     snd_seq_t *seq = nullptr;
     int port = -1, ctl_port = -1;
@@ -946,6 +951,35 @@ static void run_pulse(Plugin *w, long long idx) {
     q_run(w, idx);                                         /* this pulse's own ratchet/roll hits */
 }
 
+#ifdef PLUG_EFFECT
+#define HUB_NAME "DrumGen FX"
+#else
+#define HUB_NAME "DrumGen"
+#endif
+/* caller holds mx: the lanes for the sequencer hub (commit() copies only when something changed) */
+static void hub_publish(Plugin *w, bool playing) {
+    SeqHubData &d = w->hub.draft();
+    d.kind = SEQHUB_DRUM;
+    d.nlanes = NLANES;
+    d.running = playing;
+    d.bpm = (float)w->last_tempo;
+    for (int l = 0; l < NLANES; l++) {
+        SeqHubLane &L = d.lane[l];
+        std::snprintf(L.name, sizeof L.name, "L%d", l + 1);
+        const int len = std::max(1, std::min(ival(w, P_LEN[l]), (int)NSTEPS));
+        L.len = (uint8_t)len;
+        L.mute = !ival(w, P_ON[l]);
+        L.note = (uint8_t)(ival(w, P_NOTE[l]) & 127);
+        L.ch = (uint8_t)std::max(1, std::min(16, ival(w, P_CH[l])));
+        L.pos = (int8_t)(playing && !L.mute && w->last_step >= 0 ? (int)(w->last_step % len) : -1);
+        for (int s = 0; s < SEQHUB_STEPS; s++) {
+            d.vel[l][s] = s < len && s < NSTEPS ? w->steps[l][s] : 0;
+            d.note[l][s] = L.note;
+        }
+    }
+    w->hub.commit();
+}
+
 static void processReplacing(AEffect *e, float **in, float **out, int32_t n) {
     Plugin *w = (Plugin *)e->object;
 #ifdef PLUG_EFFECT
@@ -981,6 +1015,7 @@ static void processReplacing(AEffect *e, float **in, float **out, int32_t n) {
             w->last_ppq = ti->ppqPos; w->last_tempo = ti->tempo;
         }
         if (w->refresh) { w->refresh = false; update_display = true; }
+        if (w->hub_ok) hub_publish(w, playing);
     }
     w->blocks++;
     double t1 = now_ms();
@@ -1149,6 +1184,8 @@ extern "C" __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMa
         apply_style(w);
     }
     alsa_open(w);
+    w->hub_ok = w->hub.open(HUB_NAME, SEQHUB_DRUM, 127, 70, 0);
+    LOG("[drumgen_vst] sequencer hub: %s\n", w->hub_ok ? "lanes published" : "not available");
 
     AEffect *e = &w->fx;
     std::memset(e, 0, sizeof *e);
