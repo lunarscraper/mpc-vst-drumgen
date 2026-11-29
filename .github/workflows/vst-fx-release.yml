@@ -17,7 +17,7 @@ on:
 
 jobs:
   drumgen-fx:
-    uses: sd88me/mpc-vst-plugins/.github/workflows/vst-release.yml@259f75d0ce0f836cfd89cc0a33c550b55917cffc
+    uses: open-mpc/mpc-vst-plugins/.github/workflows/vst-release.yml@259f75d0ce0f836cfd89cc0a33c550b55917cffc
     permissions:
       contents: write
     with:
