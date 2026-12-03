@@ -6,18 +6,24 @@
  *   fixture (default): writes 11 own test templates (factory file names, simple made-up patterns) to
  *                      /tmp/drumgen_fixture -- the NGEN factory templates are not in this repo
  *   dir:               uses DRUMGEN_DIR as set (e.g. the real NGEN factory templates)
- *   none:              no template folder at all */
+ *   none:              no template folder at all
+ * TO CLIP runs against a fake mpc-clip-bridge (a Unix socket served by this test, MPC_EXT_SOCK). */
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <string>
 #include <map>
+#include <mutex>
 #include <vector>
 #include <dlfcn.h>
 #include "seqhub.h"
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <thread>
+#include <atomic>
 
 struct AEffect;
 typedef intptr_t (*audioMasterCallback)(AEffect *, int32_t, int32_t, intptr_t, void *, float);
@@ -125,6 +131,75 @@ static void write_fixture(const char *dir) {
         FILE *f = std::fopen(path.c_str(), "wb");
         if (f) { std::fwrite(b, 1, sizeof b, f); std::fclose(f); }
     }
+}
+
+
+/* ---- a fake mpc-clip-bridge for TO CLIP: answers HELLO/TRACKS/SET_LEN/REPLACE/WRITE_BATCH, records what it got ---- */
+struct FakeBridge {
+    std::string path;
+    int fd = -1;
+    std::thread th;
+    std::atomic<bool> stop{false};
+    int sel_row = 3, sel_col = 2;
+    std::vector<std::string> cmds;              /* header lines */
+    std::vector<std::string> notes;             /* note lines of REPLACE/WRITE_BATCH */
+    std::mutex mx;
+    void start(const char *p) {
+        path = p; unlink(p);
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        sockaddr_un a; std::memset(&a, 0, sizeof a); a.sun_family = AF_UNIX; std::snprintf(a.sun_path, sizeof a.sun_path, "%s", p);
+        bind(fd, (sockaddr *)&a, sizeof a); listen(fd, 4);
+        th = std::thread([this] { serve(); });
+    }
+    static bool rd(int c, std::string &buf, std::string *line) {
+        for (;;) {
+            size_t nl = buf.find('\n');
+            if (nl != std::string::npos) { *line = buf.substr(0, nl); buf.erase(0, nl + 1); return true; }
+            char t[4096]; ssize_t n = recv(c, t, sizeof t, 0);
+            if (n <= 0) return false;
+            buf.append(t, (size_t)n);
+        }
+    }
+    void serve() {
+        while (!stop) {
+            int c = accept(fd, nullptr, nullptr);
+            if (c < 0) return;
+            std::string buf, l;
+            while (rd(c, buf, &l)) {
+                std::string out;
+                { std::lock_guard<std::mutex> lk(mx); cmds.push_back(l); }
+                if (l == "HELLO") {
+                    char b[200];
+                    std::snprintf(b, sizeof b, "OK proto=2 fw=3.10.1.12 caps=x epoch=5 rev=1 ready=1 cols=7 rows=9 sel_col=%d sel_row=%d seq_mode=0\n",
+                                  sel_col, sel_row);
+                    out = b;
+                } else if (l == "TRACKS") out = "TRACK col=0 type=audio name=\"Loop\" plugin=\"\"\nTRACK col=2 type=drum name=\"Kit\" plugin=\"\"\nEND count=2\n";
+                else if (!l.compare(0, 8, "SET_LEN ")) { long long n = 0; std::sscanf(l.c_str(), "SET_LEN %*d %*d %lld", &n); out = "OK len=" + std::to_string(n) + "\n"; }
+                else if (!l.compare(0, 8, "REPLACE ") || !l.compare(0, 12, "WRITE_BATCH ")) {
+                    int n = 0;
+                    if (l[0] == 'R') std::sscanf(l.c_str(), "REPLACE %*d %*d %*d %*d %*d %d", &n);
+                    else std::sscanf(l.c_str(), "WRITE_BATCH %*d %*d %d", &n);
+                    for (int i = 0; i < n && rd(c, buf, &l); i++) { std::lock_guard<std::mutex> lk(mx); notes.push_back(l); }
+                    out = l.empty() ? "ERR\n" : (cmds.back()[0] == 'R' ? "OK removed=0 added=" : "OK written=") + std::to_string(n) + "\n";
+                } else out = "ERR unknown command\n";
+                send(c, out.data(), out.size(), MSG_NOSIGNAL);
+            }
+            close(c);
+        }
+    }
+    void finish() { stop = true; shutdown(fd, SHUT_RDWR); close(fd); if (th.joinable()) th.join(); unlink(path.c_str()); }
+};
+/* waits until STATUS shows a final clip line (the client works on its own thread) */
+static std::string wait_clip(AEffect *e, int status) {
+    float l[128], r[128], il[128] = {0}, ir[128] = {0}; float *o[2] = {l, r}, *iv[2] = {il, ir};
+    std::string s;
+    for (int i = 0; i < 300; i++) {
+        e->processReplacing(e, e->numInputs ? iv : nullptr, o, 128);
+        s = disp(e, status);
+        if (s.find("CLIP:") == 0 && s.find("sending") == std::string::npos) return s;
+        usleep(10000);
+    }
+    return s;
 }
 
 int main(int argc, char **argv) {
@@ -419,6 +494,72 @@ int main(int argc, char **argv) {
         cc(a, 16, 95, 0);
         CHECK(disp(a, echo) == "OFF", "CC 95 switches echo off");
         for (int l = 0; l < 8; l++) a->setParameter(a, on[l], 1.0f);
+    }
+    {   /* TO CLIP: the lanes as clip notes through the (fake) mpc-clip-bridge */
+        int toclip = find(a, "To Clip"), clen = find(a, "Clip Len");
+        CHECK(toclip >= 0 && clen >= 0, "to clip params");
+        ti.flags = (1 << 9) | (1 << 10);                        /* stopped */
+        setenv("MPC_EXT_SOCK", "/tmp/drumgen_no_bridge.sock", 1);
+        unlink("/tmp/drumgen_no_bridge.sock");
+        a->setParameter(a, toclip, 1.0f);
+        std::string st = wait_clip(a, status);
+        CHECK(st.find("nicht installiert") != std::string::npos, "no bridge: %s", st.c_str());
+        FakeBridge fb;
+        setenv("MPC_EXT_SOCK", "/tmp/drumgen_fake_bridge.sock", 1);
+        fb.start("/tmp/drumgen_fake_bridge.sock");
+        a->setParameter(a, clen, 1.0f / 3);                    /* 2 BARS */
+        CHECK(disp(a, clen) == "2 BARS", "clip len %s", disp(a, clen).c_str());
+        set_int(a, swing, 50, 50, 75);
+        int expect = 0;
+        for (int l = 0; l < 8; l++) {
+            std::string p = steps_only(disp(a, pat[l]));
+            if (disp(a, on[l]) != "ON" || p.empty()) continue;
+            for (int s2 = 0; s2 < 32; s2++) expect += p[s2 % p.size()] != '.';
+        }
+        a->setParameter(a, toclip, 1.0f);
+        st = wait_clip(a, status);
+        std::printf("to clip: %s (%zu notes, %d expected)\n", st.c_str(), fb.notes.size(), expect);
+        CHECK(st.find("Spur 3 / Clip 3") != std::string::npos && st.find("Noten") != std::string::npos, "status: %s", st.c_str());
+        CHECK((int)fb.notes.size() == expect && expect > 0, "clip notes %zu == shown hits %d", fb.notes.size(), expect);
+        bool order = fb.cmds.size() >= 4 && fb.cmds[0] == "HELLO" && fb.cmds[1] == "TRACKS" &&
+                     fb.cmds[2] == "SET_LEN 2 3 7680 if_epoch=5" && !fb.cmds[3].compare(0, 22, "REPLACE 2 3 -1 0 7680 ");
+        CHECK(order, "bridge commands: %s | %s", fb.cmds.size() > 2 ? fb.cmds[2].c_str() : "-", fb.cmds.size() > 3 ? fb.cmds[3].c_str() : "-");
+        /* lane 1 kick: note 36 on every hit of its pattern, 240 ticks a step, all within 2 bars */
+        std::string k1 = steps_only(disp(a, pat[0]));
+        int kicks = 0, bad = 0;
+        for (auto &nl : fb.notes) {
+            int n = 0, v = 0; long long t = 0, ln = 0;
+            std::sscanf(nl.c_str(), "%d %lld %d %lld", &n, &t, &v, &ln);
+            if (t < 0 || t >= 7680 || v < 1 || v > 127 || ln < 1) bad++;
+            if (n == 36) { kicks++; if (t % 240 || k1[(t / 240) % k1.size()] == '.') bad++; }
+        }
+        CHECK(kicks == hits(k1) && bad == 0, "kick notes %d (pattern %d), bad %d", kicks, hits(k1), bad);
+        /* swing moves odd 16ths later in the clip too */
+        set_int(a, swing, 75, 50, 75);
+        fb.notes.clear(); fb.cmds.clear();
+        a->setParameter(a, toclip, 1.0f);
+        wait_clip(a, status);
+        int odd_late = 0, odd = 0;
+        for (auto &nl : fb.notes) { long long t = 0; std::sscanf(nl.c_str(), "%*d %lld", &t); if ((t / 240) % 2) { odd++; odd_late += t % 240 == 120; } }
+        CHECK(odd > 0 && odd_late == odd, "swing 75%% delays odd steps by 120 ticks: %d of %d", odd_late, odd);
+        set_int(a, swing, 50, 50, 75);
+        /* the Main row is refused */
+        fb.sel_row = 0; fb.notes.clear(); fb.cmds.clear();
+        a->setParameter(a, toclip, 1.0f);
+        st = wait_clip(a, status);
+        CHECK(st.find("Matrix") != std::string::npos && fb.notes.empty(), "main row refused: %s", st.c_str());
+        /* an audio track is refused */
+        fb.sel_row = 1; fb.sel_col = 0; fb.notes.clear();
+        a->setParameter(a, toclip, 1.0f);
+        st = wait_clip(a, status);
+        CHECK(st.find("Audiospur") != std::string::npos && fb.notes.empty(), "audio track refused: %s", st.c_str());
+        /* CC 117 = to clip */
+        fb.sel_col = 2; fb.sel_row = 2; fb.notes.clear();
+        a->setParameter(a, cch, 1.0f);
+        cc(a, 16, 117, 127);
+        st = wait_clip(a, status);
+        CHECK(st.find("Clip 2") != std::string::npos && !fb.notes.empty(), "CC 117 sends to clip: %s", st.c_str());
+        fb.finish();
     }
     a->dispatcher(a, 1, 0, 0, nullptr, 0);
     b->dispatcher(b, 1, 0, 0, nullptr, 0);

@@ -2,7 +2,7 @@
   "name": "DrumGen",
   "vendor": "lunarscraper",
   "uid": "DGen",
-  "version": 1200,
+  "version": 1300,
   "so": "drumgen.so",
   "params": "params.json",
   "layout": "layout.conf",

@@ -63,6 +63,11 @@ params += [
     {"key": "gl_rnd", "name": "Random", "min": 0, "max": 100, "default": 50, "unit": "%", "display": "int"},
     {"key": "gl_target", "name": "Target", "options": FX_TARGETS, "default": "3+6"},
 ]
+# ---- clip export through mpc-clip-bridge (appended in 1.3.0; keep after the FX: VST index order) ----
+params += [
+    {"key": "to_clip", "name": "To Clip", "momentary": True},
+    {"key": "clip_bars", "name": "Clip Len", "options": ["1 BAR", "2 BARS", "4 BARS", "8 BARS"], "default": "2 BARS"},
+]
 json.dump({"name": "DrumGen", "params": params}, open(os.path.join(HERE, "params.json"), "w"), indent=1)
 
 # ---- skin layout (shadow_page.conf syntax, see mpc-vst-plugins docs/SKIN_STUDIO.md) ----
@@ -108,6 +113,7 @@ out += ["[tab MAIN]",
         'knob cx=600 cy=200 r=40 label="SWING" key=swing',
         'knob cx=730 cy=200 r=40 label="GATE" key=gate',
         'popup cx=930 cy=168 w=200 h=48 label="-" caption="AUTO" key=auto',
+        'button cx=1150 cy=168 label="TO CLIP" key=to_clip',
         'readout cx=1000 cy=240 w=440 h=40 label="-" caption="STATUS" key=status',
         'frame x=36 y=330 w=1207 h=382 title="-" caption="STEPS"']
 for l in range(8):   # two columns of four: lanes 1-4 left, 5-8 right; the label sits above each line
@@ -153,7 +159,9 @@ out += ["[tab PRESETS]",
         'button cx=420 cy=260 label="LOAD" key=preset_load',
         'button cx=580 cy=260 label="SAVE" key=preset_save',
         'knob cx=1040 cy=260 r=54 label="CONTROL CH" key=cc_ch',
-        'readout cx=640 cy=480 w=900 h=40 label="-" caption="STATUS" key=status',
+        'popup cx=300 cy=400 w=200 h=48 label="-" caption="CLIP LEN" key=clip_bars',
+        'button cx=520 cy=400 label="TO CLIP" key=to_clip',
+        'readout cx=640 cy=520 w=900 h=40 label="-" caption="STATUS" key=status',
         'qlinks "PRESETS" = preset,cc_ch']
 open(os.path.join(HERE, "layout.conf"), "w").write("\n".join(out) + "\n")
 print("params.json: %d params, layout.conf written" % len(params))

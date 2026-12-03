@@ -2,7 +2,7 @@
   "name": "DrumGen FX",
   "vendor": "lunarscraper",
   "uid": "DGfx",
-  "version": 1200,
+  "version": 1300,
   "so": "drumgen_fx.so",
   "effect": true,
   "params": "../vst/params.json",

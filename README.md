@@ -84,10 +84,10 @@ Groove-Bank- und Basis-Spuren trotzdem; STATUS zeigt dann `No templates in vst/d
 
 | Seite | Inhalt | Q-Links (nur Regler, keine Schalter) |
 |---|---|---|
-| MAIN | Style, Generate, Variate, Random, Swing, Gate, Auto, Status, alle 8 Patterns als Text | Style, Random, Swing, Gate, Density 1–8 |
+| MAIN | Style, Generate, Variate, Random, Swing, Gate, Auto, To Clip, Status, alle 8 Patterns als Text | Style, Random, Swing, Gate, Density 1–8 |
 | LANES 1-4 / 5-8 | pro Spur: On, Source, Pattern, Density, Length, Note, Channel, Lock, Dice | Pattern, Density, Length, Note der vier Spuren |
 | FX | Remix, Echo, Glitch (siehe unten) | alle Effekt-Regler |
-| PRESETS | Preset 1–32, Load, Save, Control Ch, Status | Preset, Control Ch |
+| PRESETS | Preset 1–32, Load, Save, Control Ch, Clip Len, To Clip, Status | Preset, Control Ch |
 
 Skin-Vorschau (ohne Live-Werte): `docs/skin-main.png`, `docs/skin-lanes.png`, `docs/skin-fx.png`, `docs/skin-presets.png`.
 
@@ -126,6 +126,29 @@ GATE (Länge der Ratchets), PROBABILITY, RANDOM (zufällige Anzahl und Velocity)
 Q-Links der Seite FX: alle Regler (Mode, Type, Every, Time, Repeats, Probability, Falloff, Gate,
 Random); Schalter und Ziele liegen nur auf dem Display.
 
+## TO CLIP: Pattern in einen Force-Clip schreiben (ab 1.3.0)
+
+Die Taste **TO CLIP** (Seite MAIN und PRESETS) schreibt die Spuren als Noten in den Clip, der auf der
+Force gerade in der Clip-Matrix ausgewählt ist. Danach ist das Pattern ein normaler Force-Clip:
+Undo, Grid-Ansicht und Speichern im Projekt funktionieren wie bei selbst eingespielten Noten.
+
+Voraussetzung ist das Addin **mpc-clip-bridge** ab 1.2.0 mit Force-Profil (Repo
+`lunarscraper/mpc-clip-bridge`). Ohne Addin zeigt STATUS `CLIP: Clip Bridge nicht installiert`, sonst
+ändert sich nichts.
+
+- **Ziel:** der ausgewählte Clip (Zeile 1–8 der Matrix). Die Main-Zeile (Sequenz) und Audiospuren
+  werden abgelehnt. Ein leerer Platz bekommt einen neuen Clip.
+- **CLIP LEN** (Seite PRESETS): 1, 2, 4 oder 8 Takte. So lang wird der Clip, jede Spur wiederholt sich
+  darin mit ihrer eigenen LENGTH (Polymetrik bleibt erhalten).
+- **Noten:** jede eingeschaltete Spur mit ihrer **NOTE** (einstellbar auf den LANES-Seiten; Voreinstellung
+  GM: 36 Kick = Pad A01, 38 Snare = A03, 42 Hat = A07 …), mit Velocity, Swing und Gate wie beim Abspielen.
+  Die MIDI-Effekte (Remix, Echo, Glitch) werden nicht geschrieben, sie bleiben Live-Effekte.
+- **Ersetzen statt anhängen:** die Noten im Clip werden ersetzt, mehrmaliges Drücken stapelt nichts.
+  Undo auf der Force: ein Schritt für die Noten, einer für die Länge, bei einem neuen Clip noch einer.
+- **STATUS** zeigt 8 Sekunden lang das Ergebnis, z. B. `CLIP: Spur 3 / Clip 2 - 64 Noten, 2 Takte`.
+- Die Socket-Verbindung läuft in einem eigenen Thread des Plugins (`vst/clipbridge.h`), nie im Audio- oder
+  UI-Thread von MPC.
+
 ## Steuerung per MIDI-CC (beide Varianten)
 
 Wie beim Euclidier: zweiter MIDI-Port „Control In“, der sich selbst mit allen Hardware-MIDI-Eingängen
@@ -144,7 +167,9 @@ Global: CC 100 Style, 101 Generate, 102 Variate, 103 Random, 104 Swing, 105 Gate
 
 Effekte: CC 90 Remix On, 91 Mode, 92 Type, 93 Every, 94 Remix Target, 95 Echo On, 96 Time,
 97 Repeats, 98 Probability, 99 Falloff, 110 Echo Target, 111 Glitch On, 112 Repeats, 113 Gate,
-114 Probability, 115 Random, 116 Glitch Target. Der Wertebereich 0–127 wird auf den Parameter verteilt; Schalter
+114 Probability, 115 Random, 116 Glitch Target.
+
+Clip: CC 117 To Clip (Taste), 118 Clip Len. Der Wertebereich 0–127 wird auf den Parameter verteilt; Schalter
 schalten ab 64 ein, Tasten (Generate, Variate, Dice, Load, Save) lösen ab 64 aus. Ein Faderfox EC4
 mit acht Density-Reglern (CC 13, 23 … 83) ist damit ein direkter NGEN-Ersatz für die Hände.
 

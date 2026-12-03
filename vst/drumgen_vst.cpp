@@ -35,12 +35,19 @@
  *   GLITCH  after NGEN's GLITCH: random ratchets (up to 8 per step), ratchet gate, probability, random.
  *   Each has its own ON switch and TARGET (all lanes, one lane or a group).
  *
+ * TO CLIP (1.3.0): writes the lanes as notes into the clip selected on the MPC/Force (Clip Matrix, row >= 1)
+ *   through mpc-clip-bridge (clipbridge.h, socket /run/mpc-ext.sock, worker thread). CLIP LEN 1/2/4/8 bars;
+ *   every lane that is ON, with its NOTE, velocity, the current Swing and Gate (MIDI FX are not written:
+ *   they stay live effects). Replaces the clip's notes (one MPC undo step, plus one for the length).
+ *   STATUS shows the result for 8 s. Without the bridge: "Clip Bridge nicht installiert", nothing else changes.
+ *
  * CONTROL BY MIDI CC (Control In port, subscribed to every hardware input, + CCs sent to the track),
  * only on "Control Ch" (OFF, 1..16; default 16):
  *   CC 10*L + k, lane L = 1..8: k = 0 on, 1 source, 2 pattern, 3 density, 4 length, 5 note,
  *                                 6 channel, 7 lock, 8 dice (>= 64)
  *   CC 100 style, 101 generate, 102 variate, 103 random, 104 swing, 105 gate, 106 auto,
  *   CC 107 preset, 108 load, 109 save (buttons: value >= 64)
+ *   CC 117 to clip (>= 64), 118 clip len
  *   FX: CC 90 remix on, 91 mode, 92 type, 93 every, 94 target, 95 echo on, 96 time, 97 repeats,
  *       98 probability, 99 falloff, 110 echo target, 111 glitch on, 112 repeats, 113 gate,
  *       114 probability, 115 random, 116 glitch target
@@ -59,6 +66,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -76,6 +84,7 @@
 #include "popup.h"    /* mpc-vst-plugins wrapper/popup.h, copied into build/ by build.sh */
 #include "grooves.h"
 #include "seqhub.h"   /* the sequencer hub: Matrix shows these lanes (same file in every plugin repo) */
+#include "clipbridge.h" /* TO CLIP: mpc-clip-bridge client (own worker thread, no I/O on host threads) */
 
 /* ---- VST2 ABI (hand-written; no Steinberg SDK) ---------------------------- */
 struct AEffect;
@@ -119,7 +128,7 @@ enum { audioMasterAutomate = 0, audioMasterGetTime = 7, audioMasterUpdateDisplay
 enum { kVstTransportPlaying = 1 << 1, kVstPpqPosValid = 1 << 9, kVstTempoValid = 1 << 10 };
 enum { effFlagsCanReplacing = 1 << 4, effFlagsProgramChunks = 1 << 5, effFlagsIsSynth = 1 << 8 };
 
-#define BUILD_ID "drumgen-1.2.0"
+#define BUILD_ID "drumgen-1.3.0"
 #ifdef PLUG_EFFECT
 #define PLUG_MODE "effect"
 #else
@@ -388,6 +397,7 @@ static int P_ON[NLANES], P_BANK[NLANES], P_ITEM[NLANES], P_DENS[NLANES], P_LEN[N
     P_CH[NLANES], P_LOCK[NLANES], P_DICE[NLANES], P_PAT[NLANES];
 static int P_RMX_ON, P_RMX_MODE, P_RMX_TYPE, P_RMX_EVERY, P_RMX_TGT, P_ECHO_ON, P_ECHO_TIME, P_ECHO_REP,
     P_ECHO_PROB, P_ECHO_FALL, P_ECHO_TGT, P_GL_ON, P_GL_REP, P_GL_GATE, P_GL_PROB, P_GL_RND, P_GL_TGT;
+static int P_TO_CLIP, P_CLIP_BARS;
 static std::once_flag g_idx_once;
 static void init_indices() {
     P_STYLE = param_index("style"); P_GEN = param_index("generate"); P_VAR = param_index("variate");
@@ -400,6 +410,7 @@ static void init_indices() {
     P_ECHO_PROB = param_index("echo_prob"); P_ECHO_FALL = param_index("echo_fall"); P_ECHO_TGT = param_index("echo_target");
     P_GL_ON = param_index("gl_on"); P_GL_REP = param_index("gl_rep"); P_GL_GATE = param_index("gl_gate");
     P_GL_PROB = param_index("gl_prob"); P_GL_RND = param_index("gl_rnd"); P_GL_TGT = param_index("gl_target");
+    P_TO_CLIP = param_index("to_clip"); P_CLIP_BARS = param_index("clip_bars");
     char k[24];
     for (int l = 0; l < NLANES; l++) {
 #define IDX(arr, suffix) std::snprintf(k, sizeof k, "l%d_" suffix, l + 1); arr[l] = param_index(k);
@@ -504,6 +515,9 @@ struct Plugin {
     bool rmx_now = false;                   /* the current bar is being remixed (status line) */
     SeqHubWriter hub;                       /* the sequencer hub (audio thread after open) */
     bool hub_ok = false;
+    std::unique_ptr<ClipBridge> clip;       /* TO CLIP: socket client with its own worker thread */
+    unsigned clip_rev = 0;                  /* last ClipBridge::revision() the display showed */
+    double clip_show_until = 0;             /* STATUS shows the clip result until then (ms) */
 #ifndef NO_ALSA
     snd_seq_t *seq = nullptr;
     int port = -1, ctl_port = -1;
@@ -727,9 +741,40 @@ static void alsa_poll(Plugin *) {}
 static void alsa_close(Plugin *) {}
 #endif
 
+/* ---- TO CLIP: the lanes as clip notes (w->mx held) --------------------------------------
+ * Same rule as playback without the MIDI FX: step s of the clip plays steps[l][s % length] of every lane
+ * that is ON, at 960 PPQ (240 ticks a 16th = 10 ticks a pulse), odd 16ths delayed by Swing, Gate long. */
+static const int CLIP_BARS[4] = {1, 2, 4, 8};
+static int clip_bars(Plugin *w) { return CLIP_BARS[std::max(0, std::min(3, ival(w, P_CLIP_BARS)))]; }
+static void render_clip(Plugin *w, int bars, std::vector<ClipNote> *out) {
+    const int TPP = 10;                                               /* ticks per pulse (960 / 96) */
+    int sw = (int)std::lround((ival(w, P_SWING) - 50) * PPS / 50.0);   /* 0..12 pulses, as run_pulse() */
+    int gate = std::max(1, ival(w, P_GATE) * PPS / 100);               /* pulses, as fire_step() */
+    out->clear();
+    for (int s = 0; s < bars * 16; s++)
+        for (int l = 0; l < NLANES; l++) {
+            if (!ival(w, P_ON[l])) continue;
+            int len = std::max(1, std::min(ival(w, P_LEN[l]), (int)NSTEPS));
+            int v = w->steps[l][s % len];
+            if (!v) continue;
+            long long tick = (long long)s * PPS * TPP + (s % 2 ? sw * TPP : 0);
+            out->push_back({ival(w, P_NOTE[l]) & 127, tick, std::min(127, std::max(1, v)), (long long)gate * TPP});
+        }
+}
+static void to_clip(Plugin *w) {
+    if (!w->clip) return;
+    int bars = clip_bars(w);
+    std::vector<ClipNote> notes;
+    render_clip(w, bars, &notes);
+    if (!w->clip->send(notes, (long long)bars * 16 * PPS * 10)) w->clip->set_status("CLIP: laeuft noch ...");
+    w->clip_show_until = now_ms() + 8000.0;
+    w->refresh = true;
+}
+
 /* ---- parameter changes with side effects (w->mx held) ------------------------------ */
 static void trigger(Plugin *w, int i) {
-    if (i == P_GEN) generate(w, 1.0f);
+    if (i == P_TO_CLIP) to_clip(w);
+    else if (i == P_GEN) generate(w, 1.0f);
     else if (i == P_VAR) generate(w, 0.25f);
     else if (i == P_LOAD) preset_load(w);
     else if (i == P_SAVE) preset_save(w);
@@ -768,8 +813,8 @@ static int cc_param(int cc) {
     const int FX1[10] = {P_RMX_ON, P_RMX_MODE, P_RMX_TYPE, P_RMX_EVERY, P_RMX_TGT, P_ECHO_ON, P_ECHO_TIME, P_ECHO_REP,
                          P_ECHO_PROB, P_ECHO_FALL};
     if (cc >= 90 && cc <= 99) return FX1[cc - 90];
-    const int FX2[7] = {P_ECHO_TGT, P_GL_ON, P_GL_REP, P_GL_GATE, P_GL_PROB, P_GL_RND, P_GL_TGT};
-    if (cc >= 110 && cc <= 116) return FX2[cc - 110];
+    const int FX2[9] = {P_ECHO_TGT, P_GL_ON, P_GL_REP, P_GL_GATE, P_GL_PROB, P_GL_RND, P_GL_TGT, P_TO_CLIP, P_CLIP_BARS};
+    if (cc >= 110 && cc <= 118) return FX2[cc - 110];
     return -1;
 }
 static void apply_cc(Plugin *w, int ch, int cc, int val) {
@@ -1014,6 +1059,12 @@ static void processReplacing(AEffect *e, float **in, float **out, int32_t n) {
             }
             w->last_ppq = ti->ppqPos; w->last_tempo = ti->tempo;
         }
+        if (w->clip) {
+            unsigned rv = w->clip->revision();
+            bool busy = w->clip->state() == ClipBridge::BUSY;
+            if (rv != w->clip_rev) { w->clip_rev = rv; if (!busy) w->clip_show_until = now_ms() + 8000.0; w->refresh = true; }
+            else if (w->clip_show_until > 0 && !busy && now_ms() >= w->clip_show_until) { w->clip_show_until = 0; w->refresh = true; }
+        }
         if (w->refresh) { w->refresh = false; update_display = true; }
         if (w->hub_ok) hub_publish(w, playing);
     }
@@ -1076,7 +1127,9 @@ static void param_display(Plugin *w, int i, char *dst) {
     if (p->momentary) { copy_str(dst, "", 24); return; }
     if (i == P_STATUS) {
         long long st = w->last_step;
-        if (!g_ntpl) std::snprintf(buf, sizeof buf, "No templates in vst/drumgen");
+        if (w->clip && (now_ms() < w->clip_show_until || w->clip->state() == ClipBridge::BUSY))
+            std::snprintf(buf, sizeof buf, "%s", w->clip->status().c_str());
+        else if (!g_ntpl) std::snprintf(buf, sizeof buf, "No templates in vst/drumgen");
         else if (st < 0) std::snprintf(buf, sizeof buf, "%d templates - stopped", g_ntpl);
         else std::snprintf(buf, sizeof buf, "Bar %lld . %lld  |  Step %lld%s", st / 16 + 1, (st % 16) / 4 + 1, st % 32 + 1,
                            w->rmx_now ? "  |  REMIX" : "");
@@ -1184,6 +1237,7 @@ extern "C" __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMa
         apply_style(w);
     }
     alsa_open(w);
+    w->clip.reset(new ClipBridge());
     w->hub_ok = w->hub.open(HUB_NAME, SEQHUB_DRUM, 127, 70, 0);
     LOG("[drumgen_vst] sequencer hub: %s\n", w->hub_ok ? "lanes published" : "not available");
 
